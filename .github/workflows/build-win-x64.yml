@@ -1,0 +1,85 @@
+name: Build Windows x64 Portable (Virtual Foreign Keys)
+
+on:
+  push:
+    branches:
+      - "build/win-x64"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-win-x64-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows-x64:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: -C link-arg=/STACK:8388608
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build desktop frontend
+        run: pnpm build
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./ -> target"
+          shared-key: win-x64-portable
+          cache-on-failure: true
+
+      - name: Build DBX Windows x64 release binary
+        shell: pwsh
+        run: cargo build --locked --package dbx --release --features custom-protocol --target x86_64-pc-windows-msvc
+
+      - name: Verify Windows executable stack reserve
+        shell: pwsh
+        run: ./.github/scripts/assert-windows-stack-reserve.ps1 -BinaryPath "target/x86_64-pc-windows-msvc/release/dbx.exe"
+
+      - name: Package portable directory
+        shell: pwsh
+        run: |
+          $exePath = "target/x86_64-pc-windows-msvc/release/dbx.exe"
+          if (!(Test-Path $exePath)) {
+            throw "Missing built binary: $exePath"
+          }
+          $outDir = "dist-win-x64"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          Copy-Item $exePath (Join-Path $outDir "DBX.exe") -Force
+          Copy-Item "LICENSE" (Join-Path $outDir "LICENSE") -Force
+          Copy-Item "README.md" (Join-Path $outDir "README.md") -Force
+          @'
+          DBX Windows x64 Build (feat/virtual-foreign-keys)
+
+          1. Run DBX.exe directly to reuse your existing local DBX connections and settings.
+          2. If you prefer isolated portable storage, create an empty file named "portable.dbx" next to DBX.exe before launching.
+          3. Right-click any cell or column header in a table DataGrid -> "Virtual foreign keys..." to configure client-side navigation links without modifying table schemas.
+          '@ | Set-Content -Path (Join-Path $outDir "README-VIRTUAL-FK.txt") -Encoding utf8NoBOM
+
+      - name: Upload Windows x64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DBX-virtual-fk-windows-x64
+          path: dist-win-x64
+          retention-days: 14
