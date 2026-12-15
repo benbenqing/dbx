@@ -1,0 +1,178 @@
+name: Build Windows x64 Release (Custom)
+
+on:
+  push:
+    branches:
+      - "build/win-x64"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-win-x64-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows-x64:
+    if: github.repository != 't8y2/dbx'
+    runs-on: windows-2022
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: -C link-arg=/STACK:8388608
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build desktop frontend
+        run: pnpm build
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./ -> target"
+          shared-key: win-x64-portable
+          cache-on-failure: true
+
+      - name: Build DBX Windows x64 release binary
+        shell: pwsh
+        run: cargo build --locked --package dbx --release --features custom-protocol --target x86_64-pc-windows-msvc
+
+      - name: Build dbx-mcp Windows x64 release binary
+        shell: pwsh
+        run: cargo build --locked --package dbx-mcp --release --target x86_64-pc-windows-msvc
+
+      - name: Verify Windows executable stack reserve
+        shell: pwsh
+        run: ./.github/scripts/assert-windows-stack-reserve.ps1 -BinaryPath "target/x86_64-pc-windows-msvc/release/dbx.exe"
+
+      - name: Bundle Windows NSIS installer
+        shell: pwsh
+        run: |
+          $noUpdaterConf = Join-Path $env:RUNNER_TEMP "tauri.no-updater.conf.json"
+          '{"bundle":{"createUpdaterArtifacts":false}}' | Set-Content -Path $noUpdaterConf -Encoding utf8NoBOM
+          pnpm tauri bundle --bundles nsis --target x86_64-pc-windows-msvc --config $noUpdaterConf
+
+      - name: Package release assets (NSIS installer + portable ZIP + dbx-mcp)
+        id: package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tauriConf = Get-Content "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json
+          $version = $tauriConf.version
+          $exePath = "target/x86_64-pc-windows-msvc/release/dbx.exe"
+          $mcpPath = "target/x86_64-pc-windows-msvc/release/dbx-mcp.exe"
+          if (!(Test-Path $exePath)) { throw "Missing built binary: $exePath" }
+          if (!(Test-Path $mcpPath)) { throw "Missing built binary: $mcpPath" }
+
+          $nsisDir = "target/x86_64-pc-windows-msvc/release/bundle/nsis"
+          $nsisExe = Get-ChildItem $nsisDir -Filter "*.exe" -File | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+          if (!$nsisExe) { throw "Missing NSIS installer in $nsisDir" }
+
+          $releaseOut = "release-out"
+          New-Item -ItemType Directory -Force -Path $releaseOut | Out-Null
+
+          $setupName = "DBX_${version}_x64-setup.exe"
+          $portableZipName = "DBX_${version}_x64-portable.zip"
+          $mcpStandaloneName = "dbx-mcp_${version}_x64.exe"
+
+          Copy-Item $nsisExe.FullName (Join-Path $releaseOut $setupName) -Force
+          Copy-Item $mcpPath (Join-Path $releaseOut $mcpStandaloneName) -Force
+
+          $portableDir = Join-Path $env:RUNNER_TEMP "DBX_${version}_x64"
+          if (Test-Path $portableDir) { Remove-Item -Recurse -Force $portableDir }
+          New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
+          Copy-Item $exePath (Join-Path $portableDir "DBX.exe") -Force
+          Copy-Item $mcpPath (Join-Path $portableDir "dbx-mcp.exe") -Force
+          Copy-Item "LICENSE" (Join-Path $portableDir "LICENSE") -Force
+          Copy-Item "README.md" (Join-Path $portableDir "README.md") -Force
+
+          $readme = @'
+          DBX v__VERSION__ Custom Windows x64 Release Build
+          Commit: __SHA__
+
+          Included features on top of upstream main (v__VERSION__):
+          - PR #15906: Client-side Virtual Foreign Keys, composite FK display labels, SQL query FK navigation (SELECT * & JOIN), legacy refColumn migration, uniqueness validation, PostgreSQL search_path FK resolution
+          - PR #17012: ShardingSphere sharded table & sharded database patterns (ds_${0..3}, t_order_${0..15}, co-sharded binding tables) + dbx-mcp virtual FK tools (dbx_virtual_fk_list, dbx_virtual_fk_upsert, dbx_virtual_fk_delete) + live desktop hot-reload
+          - PR #17096 (merged in main): Windows borderless maximize work-area fix (prevents covering/blacking out taskbar on cloud desktops / VDI)
+
+          Usage:
+          1. Run DBX.exe directly to reuse your existing local DBX connections and settings, OR install via __SETUP_NAME__.
+          2. For isolated portable storage, create an empty file named "portable.dbx" next to DBX.exe before launching.
+          3. dbx-mcp.exe includes the new virtual foreign key MCP tools for AI agents.
+          '@
+          $readme = $readme.Replace("__VERSION__", $version).Replace("__SHA__", $env:GITHUB_SHA).Replace("__SETUP_NAME__", $setupName)
+          Set-Content -Path (Join-Path $portableDir "README-CUSTOM-BUILD.txt") -Value $readme -Encoding utf8NoBOM
+
+          Compress-Archive -Path $portableDir -DestinationPath (Join-Path $releaseOut $portableZipName) -Force
+
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "setup_name=$setupName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "portable_zip_name=$portableZipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "mcp_name=$mcpStandaloneName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Get-ChildItem $releaseOut | Format-Table Name, Length
+
+      - name: Upload Windows x64 release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: DBX-custom-windows-x64
+          path: release-out
+          retention-days: 30
+
+      - name: Publish GitHub Release on fork
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = "${{ steps.package.outputs.version }}"
+          $setupName = "${{ steps.package.outputs.setup_name }}"
+          $portableZipName = "${{ steps.package.outputs.portable_zip_name }}"
+          $mcpName = "${{ steps.package.outputs.mcp_name }}"
+          $shortSha = $env:GITHUB_SHA.Substring(0, 8)
+          $tag = "v${version}-custom"
+          $title = "DBX v${version} Custom Windows x64 Release"
+          $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          $notes = @'
+          Personal Windows x64 release build built from `build/win-x64` (commit `__SHORT_SHA__`) based on upstream `main` (v__VERSION__).
+
+          ### Included Changes
+          - **PR #15906**: Client-side Virtual Foreign Keys, composite FK display labels, SQL query FK navigation (`SELECT *` & `JOIN`), legacy `refColumn` migration, target uniqueness validation, and PostgreSQL `search_path` FK resolution.
+          - **PR #17012**: ShardingSphere sharded table & sharded database pattern support (`ds_${0..3}`, `t_order_${0..15}`, 1:1 binding tables) + `dbx-mcp` virtual FK tools (`dbx_virtual_fk_list`, `dbx_virtual_fk_upsert`, `dbx_virtual_fk_delete`) + desktop hot-reload.
+          - **PR #17096** *(merged in upstream main)*: Windows borderless maximized work-area fix (prevents covering/blacking out the taskbar on cloud desktops / VDI).
+
+          ### Downloads
+          - `__SETUP_NAME__` — Windows x64 NSIS Installer (unsigned)
+          - `__PORTABLE_ZIP_NAME__` — Portable ZIP (contains `DBX.exe` + `dbx-mcp.exe`)
+          - `__MCP_NAME__` — Standalone `dbx-mcp` binary with virtual FK tools
+          '@
+          $notes = $notes.Replace("__SHORT_SHA__", $shortSha).Replace("__VERSION__", $version).Replace("__SETUP_NAME__", $setupName).Replace("__PORTABLE_ZIP_NAME__", $portableZipName).Replace("__MCP_NAME__", $mcpName)
+          Set-Content -Path $notesFile -Value $notes -Encoding utf8NoBOM
+
+          $assets = @(Get-ChildItem "release-out" -File | Select-Object -ExpandProperty FullName)
+          gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @assets --repo $env:GITHUB_REPOSITORY --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
+            gh release edit $tag --repo $env:GITHUB_REPOSITORY --title $title --notes-file $notesFile --target $env:GITHUB_SHA
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit failed" }
+          } else {
+            gh release create $tag @assets --repo $env:GITHUB_REPOSITORY --title $title --notes-file $notesFile --target $env:GITHUB_SHA
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
+          }
